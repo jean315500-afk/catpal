@@ -1,5 +1,6 @@
 // The account sheet: keep these letters with an email (sign up — the same account, its letters and photos kept), sign
 // back in from another device (a link by email, no password), or settings (letter emails, sign out, and — if there's one — a small donation link). Nothing here is ever shown to anyone else.
+// Either way, notifications on this device (no email needed): on/off at once, or why they can't be had here.
 import { I } from '../dc/runtime';
 import type { Vals } from '../dc/runtime';
 
@@ -43,6 +44,7 @@ export default function AccountSheet({ v }: { v: Vals }) {
             {a.resend ? <span onClick={a.toRegister} role="button" tabIndex={0} onKeyDown={press(a.toRegister)} style={{ display: 'inline-block', marginTop: '8px', fontWeight: 700, fontSize: '14px', color: INK, textDecoration: 'underline', cursor: 'pointer' }}>{I(a.resend)}</span> : null}
             <div style={{ marginTop: '10px', borderTop: '1px solid #EAE2D3' }}>
               <Check on={!!a.notify} label={a.notifyLabel} onToggle={a.toggleNotify} />
+              {a.push ? <Check on={a.push.on} label={a.push.label} sub={a.push.sub} onToggle={a.push.toggle} disabled={!a.push.can || a.push.busy} /> : null}
             </div>
             {/* (matching is what CatPal is for: always on, nothing to turn off. Where you're from: found by itself, not picked) */}
             {a.donate ? <a href={a.donate.url} target="_blank" rel="noopener noreferrer" style={{ display: 'block', marginTop: '18px', textAlign: 'center', fontWeight: 600, fontSize: '13.5px', color: '#8A5A2B' }}>{I(a.donate.label)}</a> : null}
@@ -68,6 +70,12 @@ export default function AccountSheet({ v }: { v: Vals }) {
               style={{ ...btn, marginTop: '14px', background: a.busy ? '#B9B2A4' : INK, boxShadow: a.busy ? 'none' : '0 10px 22px rgba(34,48,74,.2)' }}>
               <span style={{ fontWeight: 700, fontSize: 'var(--fs-button)', color: '#fff' }}>{I(a.busy ? a.busyLabel : a.go)}</span>
             </div>
+            {/* (signing up: this device's notifications, apart — they work with or without the email) */}
+            {a.push && !signin ? (
+              <div style={{ marginTop: '16px', borderTop: '1px solid #EAE2D3' }}>
+                <Check on={a.push.on} label={a.push.label} sub={a.push.sub} onToggle={a.push.toggle} disabled={!a.push.can || a.push.busy} />
+              </div>
+            ) : null}
             {a.switchLabel ? <span onClick={a.switchTo} role="button" tabIndex={0} onKeyDown={press(a.switchTo)} style={{ display: 'block', marginTop: '12px', textAlign: 'center', fontWeight: 600, fontSize: '13.5px', color: INK, textDecoration: 'underline', textUnderlineOffset: '3px', cursor: 'pointer' }}>{I(a.switchLabel)}</span> : null}
           </>
         )}

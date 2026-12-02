@@ -92,6 +92,11 @@ export async function saveMySettings(p: { notify?: boolean; match?: boolean }): 
   return must(await supabase.rpc('save_my_settings', { p_notify: p.notify ?? null, p_match: p.match ?? null })) as any;
 }
 /** here now (and letters waiting for a CatPal looked at again) */
+/** this device's push notifications, kept for me (supabase/fix-2026-12-02-push.sql) — or forgotten */
+export async function savePushDevice(d: { endpoint: string; p256dh: string; auth: string }, lang: string) {
+  must(await supabase.rpc('save_push_subscription', { p_endpoint: d.endpoint, p_p256dh: d.p256dh, p_auth: d.auth, p_lang: lang }));
+}
+export async function removePushDevice(endpoint: string) { must(await supabase.rpc('remove_push_subscription', { p_endpoint: endpoint })); }
 export async function touchMe() { await supabase.rpc('touch_me'); }
 /** a first letter: the operator's thread (Sophie & Tori). Null: no operator set, or I've had my welcome already */
 export async function welcomeThread(): Promise<string | null> {

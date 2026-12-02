@@ -13,7 +13,7 @@ import type { FeedItem, Letter, MomentCard, Profile, Thread } from './community/
 import { nextRenewal, PLAN, PLUS_SAMPLE, readPlan, TRAITS, writePlan, type Plan } from "./community/plan";
 import { COUNTRY_COORDS, countryName, countryOptions, detectCountry, distanceKm, travelMs, flagOf, globePoint, guessCountry, POSTMARK_COUNTRIES, ALL_POSTMARKS, postmarkFiles, postmarkOf, stampOf } from './community/countries';
 import { dataUrlToBlob, toUploadJpeg } from './community/image';
-import { enableReplyNotifications, REPLY_NOTIFY_OFFERED, replyNotifyState } from './community/notify';
+import { disableReplyNotifications, enableReplyNotifications, REPLY_NOTIFY_OFFERED, replyNotifyState, syncReplyNotifications } from './community/notify';
 import { fmtDate, fmtListTime } from './community/dates';
 import { initialLang, saveLang } from './community/lang';
 import { kakaoConfigured, loadKakao, shareKakao } from './community/kakao';
@@ -210,8 +210,8 @@ export default class CatPalLogic extends DCLogic {
     invites: [], inv: INVITE_TOKEN ? { token: INVITE_TOKEN, phase: "loading", d: null } : null,
     // cat pal links: the step after the story ("start with a friend?"), a friend's link to accept, and my links' threads
     palShare: null, palInv: null, palThreads: [],
-    // reply notifications (Arrived): on only once really registered on this device
-    notify: replyNotifyState(),
+    // notifications on this device (Arrived, Settings): on only once really registered here (and with the server)
+    notify: replyNotifyState(), notifyBusy: false,
     // (testing) "we'll email you when they write back": the address being typed, saved, or put off for this letter
     em: { value: "", busy: false, err: "", saved: readNotifyEmail(), skipped: -1 },
     // the account (email sign-in), its settings (letter emails, matching), the operator & donation link, a letter
@@ -379,7 +379,24 @@ export default class CatPalLogic extends DCLogic {
       else if (here.length) api.saveCatTraits(me.id, here).catch(() => { /* not set up yet */ });   // (picked before there was a profile)
     });
   }
-  loadAll() { this.loadTraits(); this.loadFeed(); this.loadTop(); this.refreshMail(); this.loadMine(); this.loadMap(); this.loadExplore(); this.loadMyPosts(); this.loadPpPhoto(); }
+  // ---------------------------------------------------------------- notifications on this device (push)
+  /** this device, kept for me (in the language I'm using) */
+  savePush = (d: { endpoint: string; p256dh: string; auth: string }) => api.savePushDevice(d, this.state.lang || APP_LANG);
+  /** each start, a new account here, or another language: the server told again (on only if it was turned on here) */
+  syncPush() { if (this.state.me) syncReplyNotifications(this.savePush).then((notify) => this.setState({ notify })).catch(() => {}); }
+  async pushOn() {
+    if (!this.state.me || this.state.notifyBusy) return;
+    this.setState({ notifyBusy: true });
+    const notify = await enableReplyNotifications(this.savePush).catch(() => "failed" as const);
+    this.setState({ notify, notifyBusy: false });
+  }
+  async pushOff() {
+    if (this.state.notifyBusy) return;
+    this.setState({ notifyBusy: true });
+    const notify = await disableReplyNotifications(api.removePushDevice).catch(() => replyNotifyState());
+    this.setState({ notify, notifyBusy: false });
+  }
+  loadAll() { this.syncPush(); this.loadTraits(); this.loadFeed(); this.loadTop(); this.refreshMail(); this.loadMine(); this.loadMap(); this.loadExplore(); this.loadMyPosts(); this.loadPpPhoto(); }
   /** the passport's photo, if one was picked (else it shows the first photo saved) */
   async loadPpPhoto() { const me = this.state.me; if (!me) return; try { this.setState({ ppPhoto: await api.myProfilePhoto(me.id) }); } catch (_) { /* the first photo, as before */ } }
   /** the passport, edited: its photo (a new one picked) and the name on it */
@@ -1307,12 +1324,14 @@ export default class CatPalLogic extends DCLogic {
   /** a new visitor on this device (a kiosk, a shared phone): signed out, and everything this device kept is cleared */
   async startOver() {
     if (!confirm(this.tx("acStartOverQ"))) return;
+    await disableReplyNotifications(api.removePushDevice).catch(() => {});   // (no more of that account's letters here)
     try { await api.signOut(); } catch (_) { /* cleared below all the same */ }
     try { localStorage.clear(); sessionStorage.clear(); } catch (_) {}
     location.href = location.pathname;
   }
   async acctSignOut() {
     if (!confirm(this.tx("acSignOutQ"))) return;
+    await disableReplyNotifications(api.removePushDevice).catch(() => {});   // (no more of that account's letters here)
     await api.signOut();
     try { ["catpal-auth", "cp-onboarded", "cp-cat-name", "cp-letter-draft", HAS_MAIL, PAL_PENDING].forEach((k) => localStorage.removeItem(k)); } catch (_) {}
     location.href = location.pathname;
@@ -2103,7 +2122,12 @@ export default class CatPalLogic extends DCLogic {
           privacy: tx("acPrivacy"), close: () => { const after = this.state.acct?.after; this.setState({ acct: null }); if (after === "mailbox" && this.state.waitingPal) this.waitToMailbox(); }, closeLabel: tx("plClose"),
           donate: a.mode === "settings" && st.cfg?.donation_url ? { label: tx("dnLabel"), url: st.cfg.donation_url } : null,
           set: (e: any) => this.setAcct({ email: e.target.value.slice(0, 120), err: "" }), submit: () => this.acctSubmit(),
-          toggleNotify: () => this.acctToggle("notify") };
+          toggleNotify: () => this.acctToggle("notify"),
+          // notifications on this device: for anyone here (no email needed); where they can't be had, why
+          push: REPLY_NOTIFY_OFFERED && me ? { on: st.notify === "on", busy: !!st.notifyBusy, label: tx("psNotify"),
+            can: st.notify === "on" || st.notify === "off" || st.notify === "failed",
+            sub: st.notify === "ios" ? tx("psIOS") : st.notify === "denied" ? tx("arrNotifyDenied") : st.notify === "unavailable" ? tx("psNA") : st.notify === "failed" ? tx("arrNotifyFail") : "",
+            toggle: () => (st.notify === "on" ? this.pushOff() : this.pushOn()) } : null };
       })() : null,
       openSettings: me ? () => this.openAccount() : null, settingsLabel: tx(st.account?.confirmed ? "acSettingsTitle" : "acKeepLetters"),
       // Home, once letters have gone or come: the red mailbox — the letters kept in it (0 / 1 / more poking out), the
@@ -2697,9 +2721,10 @@ export default class CatPalLogic extends DCLogic {
               close: () => this.setState({ em: { ...this.state.em, justSaved: false } }) };
           })(),
           // replies: notify me (on only when it really is), or on to the Mailbox
-          arrNotify: { state: REPLY_NOTIFY_OFFERED ? st.notify : "hidden", label: tx("arrNotify"), view: tx("arrViewMailbox"), on: tx("arrNotifyOn"),
-            note: !REPLY_NOTIFY_OFFERED ? "" : st.notify === "unavailable" ? tx("arrNotifyNA") : st.notify === "denied" ? tx("arrNotifyDenied") : st.notify === "failed" ? tx("arrNotifyFail") : "",
-            go: async () => { const r = await enableReplyNotifications(); this.setState({ notify: r }); } },
+          // (an iPhone outside the home-screen app: how to get them; a browser without them: just the Mailbox)
+          arrNotify: { state: !REPLY_NOTIFY_OFFERED ? "hidden" : st.notify === "ios" ? "unavailable" : st.notify, label: tx("arrNotify"), view: tx("arrViewMailbox"), on: tx("arrNotifyOn"),
+            note: !REPLY_NOTIFY_OFFERED ? "" : st.notify === "ios" ? tx("psIOS") : st.notify === "denied" ? tx("arrNotifyDenied") : st.notify === "failed" ? tx("arrNotifyFail") : "",
+            go: () => this.pushOn() },
           // a reply that went: the first to that country stamps its postmark in the passport (once); later ones just count
           arrReward: st.replyReward && dest && st.replyReward.cc === dest.cc ? {
             // (their origin's postmark: where they're from, which may not be where the letter flew to)
@@ -2783,7 +2808,7 @@ export default class CatPalLogic extends DCLogic {
       closeLang: () => this.setState({ langOpen: false }),
       langCurrent: L.toUpperCase(),
       langCaret: st.langOpen ? "rotate(135deg) translate(-1px,-1px)" : "rotate(-45deg) translate(1px,-1px)",
-      langOpts: LANGS.map(([id, label]) => ({ id, label })).map((o) => ({ ...o, bg: L === o.id ? "#F6F6F6" : "transparent", checkOpacity: L === o.id ? 1 : 0, pick: () => { saveLang(o.id); this.setState({ lang: o.id, langOpen: false }); } })),
+      langOpts: LANGS.map(([id, label]) => ({ id, label })).map((o) => ({ ...o, bg: L === o.id ? "#F6F6F6" : "transparent", checkOpacity: L === o.id ? 1 : 0, pick: () => { saveLang(o.id); this.setState({ lang: o.id, langOpen: false }); this.syncPush(); } })),
       // ?mapSample=1 only: sample pals and letters on the Map (nothing real; the subtitle says it's a sample)
       ...(MAP_SAMPLE ? (() => {
         const hc = COUNTRY_COORDS[myCC] ? myCC : "KR", h = COUNTRY_COORDS[hc], pals = SAMPLE_PALS.filter((p) => p[0] !== hc && COUNTRY_COORDS[p[0]]);

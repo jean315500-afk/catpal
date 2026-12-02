@@ -1,4 +1,4 @@
-// notify-letters — "🐾 You've got a new cat letter", by email. Run every minute (Supabase Cron → this function).
+// notify-letters — "🐾 You've got a new cat letter", by email and by push. Run every minute (Supabase Cron → this function).
 //
 // Each run: letters waiting for a CatPal are looked at again (process_match_queue), then the emails that are due are
 // claimed (claim_emails — each one by one run only; see supabase/fix-2026-11-14-nomad-market.sql):
@@ -16,13 +16,25 @@
 //   APP_URL             the app, e.g. https://catpal.app — "Open your letter" goes to APP_URL/?open=<letter id>
 //   CRON_SECRET         any long random text; the schedule sends it as the "x-cron-secret" header
 //   RESEND_API_URL      (optional, for local tests) where to send instead of Resend
-// SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are there already. Missing a setting: nothing is claimed or marked sent,
-// and the run answers 500 with what's missing.
+// SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are there already.
+//
+// Pushes (supabase/fix-2026-12-02-push.sql): the same two kinds, to every device the person turned them on for — with
+// or without an email. Claimed by claim_pushes, asked again just before (push_still_wanted), each device's answer
+// noted (push_device_result: a device its browser dropped, 404/410, is forgotten). Sent if any device took it; tried
+// again (3 tries in all) only if none did. Its own settings:
+//   VAPID_PUBLIC_KEY    \ the key pair from `npx web-push generate-vapid-keys` (the public one is also the app's
+//   VAPID_PRIVATE_KEY   /  VITE_VAPID_PUBLIC_KEY). Never change them once devices are on: those devices stop getting pushes
+//   VAPID_SUBJECT       how a push service can reach CatPal: "mailto:you@your-domain" or "https://catpal.app"
+// (and APP_URL, above). Each channel runs only with its settings: one that's missing is said in the answer (500 only
+// when neither can run — matching is done either way). Nothing is claimed or marked sent for a channel missing one.
+
+import { sendPush, type Vapid, type PushTarget } from "./webpush.ts";
 
 const env = (k: string) => (globalThis as any).Deno?.env.get(k) || "";
 const URL_ = env("SUPABASE_URL"), SERVICE = env("SUPABASE_SERVICE_ROLE_KEY");
 const RESEND = env("RESEND_API_KEY"), FROM = env("MAIL_FROM_ADDRESS"), APP = env("APP_URL"), SECRET = env("CRON_SECRET");
 const RESEND_URL = env("RESEND_API_URL") || "https://api.resend.com/emails";
+const VAPID: Vapid = { publicKey: env("VAPID_PUBLIC_KEY"), privateKey: env("VAPID_PRIVATE_KEY"), subject: env("VAPID_SUBJECT") };
 
 const rpc = async (fn: string, args: Record<string, unknown> = {}) => {
   const r = await fetch(`${URL_}/rest/v1/rpc/${fn}`, { method: "POST", headers: { apikey: SERVICE, Authorization: "Bearer " + SERVICE, "content-type": "application/json" }, body: JSON.stringify(args) });
@@ -54,11 +66,7 @@ export function letterEmail(d: Due, appUrl: string) {
   return { subject, html, text };
 }
 
-export async function run(): Promise<{ status: number; body: unknown }> {
-  const missing = [["RESEND_API_KEY", RESEND], ["MAIL_FROM_ADDRESS", FROM], ["APP_URL", APP]].filter(([, v]) => !v).map(([k]) => k);
-  // (matching never needs mail: done first, whatever else is missing)
-  try { await rpc("process_match_queue", { p_limit: 20 }); } catch (_) { /* tried again next minute */ }
-  if (missing.length) return { status: 500, body: { error: "missing settings", missing } };
+async function sendEmails() {
   const due: Due[] = (await rpc("claim_emails", { p_limit: 20 })) || [];
   let sent = 0, failed = 0, skipped = 0;
   for (const d of due) {
@@ -75,9 +83,63 @@ export async function run(): Promise<{ status: number; body: unknown }> {
       try { await rpc("finish_email", { p_id: d.id, p_result: "failed", p_error: String((e as Error)?.message || e).slice(0, 300) }); } catch (_) { /* stays "sending": taken again after 10 minutes */ }
     }
   }
-  // (counts only: no address or link is ever logged)
-  console.log(JSON.stringify({ claimed: due.length, sent, failed, skipped }));
-  return { status: 200, body: { claimed: due.length, sent, failed, skipped } };
+  return { claimed: due.length, sent, failed, skipped };
+}
+
+type DuePush = { id: string; kind: "letter" | "matched"; letter_id: string; from_name: string | null; to_name: string | null; attempts: number;
+  devices: (PushTarget & { lang: string })[] };
+
+/** what the notification says, in the language the device was turned on in (Korean or English) */
+export function pushMessage(d: Pick<DuePush, "kind" | "letter_id" | "from_name" | "to_name">, lang: string, appUrl: string) {
+  const link = new URL(appUrl); link.searchParams.set("open", d.letter_id);
+  const from = oneLine(d.from_name || ""), to = oneLine(d.to_name || ""), ko = lang === "ko";
+  const [title, body] = d.kind === "matched"
+    ? ko ? ["🐾 편지가 캣팔을 만났어요", to ? `${to}에게 편지가 도착했어요. 답장이 오면 알려드릴게요.` : "새 캣팔에게 편지가 도착했어요."]
+         : ["🐾 Your letter found a CatPal", to ? `Your letter is with ${to} now. We’ll tell you when they write back.` : "Your letter is with a new CatPal now."]
+    : ko ? ["🐾 새 고양이 편지가 왔어요", from ? `${from}에게서 편지가 왔어요.` : "캣팔에게서 편지가 왔어요."]
+         : ["🐾 You’ve got a new cat letter", from ? `${from} sent you a letter.` : "A CatPal sent you a letter."];
+  return { title, body, url: link.toString(), tag: "letter-" + d.letter_id };
+}
+
+async function sendPushes() {
+  const due: DuePush[] = (await rpc("claim_pushes", { p_limit: 20 })) || [];
+  let sent = 0, failed = 0, skipped = 0;
+  for (const d of due) {
+    try {
+      if (!d.devices?.length || !(await rpc("push_still_wanted", { p_id: d.id }))) { await rpc("finish_push", { p_id: d.id, p_result: "skipped", p_error: "not wanted at send time" }); skipped++; continue; }
+      let ok = 0, gone = 0; const errors: string[] = [];
+      for (const dev of d.devices) {
+        try {
+          const r = await sendPush(dev, pushMessage(d, dev.lang, APP), VAPID, { topic: d.letter_id.replace(/-/g, "") });
+          if (r.ok || r.gone) await rpc("push_device_result", { p_endpoint: dev.endpoint, p_ok: r.ok }).catch(() => {});
+          if (r.ok) ok++; else if (r.gone) gone++; else errors.push(r.error || String(r.status));
+        } catch (e) { errors.push(String((e as Error)?.message || e).slice(0, 200)); }
+      }
+      // (any device that took it: sent — not tried again, so no device gets it twice)
+      const result = ok ? "sent" : gone === d.devices.length ? "skipped" : "failed";
+      await rpc("finish_push", { p_id: d.id, p_result: result, p_error: result === "skipped" ? "every device had dropped it" : errors.join(" · ").slice(0, 400) || null });
+      if (result === "sent") sent++; else if (result === "skipped") skipped++; else failed++;
+    } catch (e) {
+      failed++;
+      try { await rpc("finish_push", { p_id: d.id, p_result: "failed", p_error: String((e as Error)?.message || e).slice(0, 300) }); } catch (_) { /* taken again after 10 minutes */ }
+    }
+  }
+  return { claimed: due.length, sent, failed, skipped };
+}
+
+export async function run(): Promise<{ status: number; body: unknown }> {
+  const miss = (pairs: [string, string][]) => pairs.filter(([, v]) => !v).map(([k]) => k);
+  const emailMissing = miss([["RESEND_API_KEY", RESEND], ["MAIL_FROM_ADDRESS", FROM], ["APP_URL", APP]]);
+  const pushMissing = miss([["VAPID_PUBLIC_KEY", VAPID.publicKey], ["VAPID_PRIVATE_KEY", VAPID.privateKey], ["VAPID_SUBJECT", VAPID.subject], ["APP_URL", APP]]);
+  // (matching never needs mail: done first, whatever else is missing)
+  try { await rpc("process_match_queue", { p_limit: 20 }); } catch (_) { /* tried again next minute */ }
+  const body: Record<string, unknown> = {};
+  // each channel on its own: one failing (or not set up) never stops the other
+  try { body.email = emailMissing.length ? { missing: emailMissing } : await sendEmails(); } catch (e) { body.email = { error: String((e as Error)?.message || e).slice(0, 300) }; }
+  try { body.push = pushMissing.length ? { missing: pushMissing } : await sendPushes(); } catch (e) { body.push = { error: String((e as Error)?.message || e).slice(0, 300) }; }
+  // (counts only: no address, device or link is ever logged)
+  console.log(JSON.stringify(body));
+  return { status: emailMissing.length && pushMissing.length ? 500 : 200, body };
 }
 
 (globalThis as any).Deno?.serve(async (req: Request) => {

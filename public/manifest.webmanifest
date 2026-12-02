@@ -1,0 +1,15 @@
+{
+  "name": "CatPal",
+  "short_name": "CatPal",
+  "description": "Send cat photos and letters to friends you know or a random Cat Pal around the world.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#BFE2E6",
+  "theme_color": "#FBF7EE",
+  "icons": [
+    { "src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png" },
+    { "src": "/assets/catpal-icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+  ]
+}

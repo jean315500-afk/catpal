@@ -131,6 +131,14 @@ edit the screen component. Asset paths in the notes below are relative to
   outline, "No new Cat Mail — something is on its way ✈️") replaces the dashed
   box and blob doodle.
 
+- Push notifications ("🐾 You've got a new cat letter") on the phone or browser itself, for anyone — a visitor
+  without an email too: "Notify me of replies" on the Arrived page, and "Notify me on this device" in the account
+  sheet. `public/sw.js` shows them (it caches nothing), `public/manifest.webmanifest` makes the home-screen app
+  (on an iPhone the only place they can be turned on — the app says so). Sent by the same `notify-letters` function
+  as the emails (`supabase/functions/notify-letters/webpush.ts`, no library); the queue is
+  `supabase/fix-2026-12-02-push.sql`. Shown only when the build has `VITE_VAPID_PUBLIC_KEY`. Setup:
+  `supabase/functions/notify-letters/README.md`, section 7.
+
 ## Demo video
 
 `video/catpal-demo.mp4` (~1 min, 430×900 @2x) walks the whole flow from the
